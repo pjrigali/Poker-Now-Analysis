@@ -1,9 +1,23 @@
 """
 """
+import json
+import os
 from dataclasses import dataclass
 from poker.utils.functions import parse_games
 from poker.utils.class_functions import _get_attributes, _clean_print, _flatten_group, _group_name_blank
 from poker.utils.tools import percent, native_median
+
+
+def _load_default_grouped() -> dict:
+    """Load default player-to-ID mappings from poker/player_groups.json."""
+    config_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        'player_groups.json',
+    )
+    if not os.path.exists(config_path):
+        return {}
+    with open(config_path, 'r', encoding='utf-8') as f:
+        return {name: tuple(ids) for name, ids in json.load(f).items()}
 
 
 @dataclass
@@ -33,7 +47,10 @@ class Poker:
         """
         self.user = user_inputs.get('me')
         self.repo = user_inputs.get('repo')
-        self.grouped = user_inputs.get('grouped')
+        raw_grouped = user_inputs.get('grouped')
+        if raw_grouped is None:
+            raw_grouped = _load_default_grouped()
+        self.grouped = {k: tuple(v) for k, v in raw_grouped.items()}
         self._line_limit = user_inputs.get('line_limit', 50)
         self._item_limit = user_inputs.get('item_limit', 10)
         self._inputs = list(user_inputs.values())
@@ -88,9 +105,9 @@ class Poker:
                 if n:
                     if n not in d:
                         d[n] = 0.0
-                    if i['move'] == 'Joined':
+                    if i['move'] in ('Joined', 'Admin Update'):
                         d[n] -= i['value']
-                    elif i['move'] in ('Stands', 'Quits'):
+                    elif i['move'] in ('Stands', 'Quits', 'End Cashout'):
                         d[n] += i['value']
         return {k: round(v / dollar_amount, 2) for k, v in d.items()}
 

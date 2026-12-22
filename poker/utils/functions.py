@@ -39,83 +39,15 @@ def player_id_name(s: str):
 
 
 def read_csv(folder: str, file_name: str) -> list:
-    rows = []
-    with open(os.path.join(folder, file_name), 'r', encoding='latin1') as f:
-        rows.extend(csv.DictReader(f, delimiter=','))
-        f.close()
-    return rows
-
-
-def get_player_lookup(path: str, grouped: dict = None) -> dict:
-    """Read poker log CSVs and return a mapping of player IDs to known names.
-
-    Parameters
-    ----------
-    path : str
-        Either a path to a single CSV file **or** a folder containing CSV files.
-        When a folder is provided every ``.csv`` file in the folder is scanned.
-    grouped : dict, optional
-        A canonical guide mapping real names to their known IDs, e.g.
-        ``{'Peter': ('mQWfGaGPXE', 'hOG9_DzBzN'), ...}``.
-        When provided the return shape changes — see below.
-
-    Returns
-    -------
-    dict
-        **Without** ``grouped``:
-            ``{player_id: [name1, name2, ...]}`` – raw ID → display-name lookup.
-
-        **With** ``grouped``:
-            ``{canonical_name: {'ids': [...], 'names': [...]}}`` where ``ids``
-            are taken from ``grouped`` and ``names`` is the deduplicated union
-            of every display name seen in the data for those IDs.
-    """
-    # Decide whether path is a file or directory and build file list
-    if os.path.isfile(path):
-        folder, files = os.path.dirname(path), [os.path.basename(path)]
-    else:
-        folder = path
-        files = [f for f in os.listdir(path) if f.endswith('.csv')]
-
-    # Pattern captures the "Name @ ID" tokens wrapped in quotes within entries
-    pattern = re.compile(r'"([^"]+?)\s*@\s*([^"]+)"')
-
-    # Build raw id -> [display names] lookup from every CSV row
-    raw_lookup: dict[str, list[str]] = {}
-    for file in files:
-        rows = read_csv(folder, file)
-        for row in rows:
-            entry = row.get('entry', '')
-            for name, pid in pattern.findall(entry):
-                name = name.strip()
-                pid = pid.strip()
-                if pid not in raw_lookup:
-                    raw_lookup[pid] = []
-                if name not in raw_lookup[pid]:
-                    raw_lookup[pid].append(name)
-
-    if grouped is None:
-        return raw_lookup
-
-    # Collect all IDs claimed by the guide
-    grouped_ids = {pid for ids in grouped.values() for pid in ids}
-
-    # Merge with the canonical guide
-    merged: dict[str, dict] = {}
-    for canonical_name, ids in grouped.items():
-        all_names = []
-        for pid in ids:
-            for display_name in raw_lookup.get(pid, []):
-                if display_name not in all_names:
-                    all_names.append(display_name)
-        merged[canonical_name] = {'ids': list(ids), 'names': all_names}
-
-    # Add any IDs found in the data that aren't covered by the guide
-    for pid, names in raw_lookup.items():
-        if pid not in grouped_ids:
-            merged[pid] = {'ids': [pid], 'names': names}
-
-    return merged
+    """Read a Poker Now CSV log, stripping any UTF-8 BOM with latin1 fallback."""
+    file_path = os.path.join(folder, file_name)
+    for encoding in ('utf-8-sig', 'latin1'):
+        try:
+            with open(file_path, 'r', encoding=encoding) as f:
+                return list(csv.DictReader(f, delimiter=','))
+        except UnicodeDecodeError:
+            continue
+    raise UnicodeDecodeError('utf-8-sig', b'', 0, 1, f'Unable to decode {file_path}')
 
 
 def rename_logs(path: str, dry_run: bool = False) -> list:
@@ -300,13 +232,36 @@ def find_duplicates(path: str, dry_run: bool = True, delete: bool = False) -> di
     return duplicates
 
 
+def _load_game_overrides() -> dict:
+    """Load per-game parser overrides (e.g., start_hand) from poker/game_overrides.json."""
+    import json
+    overrides_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        'game_overrides.json',
+    )
+    if not os.path.exists(overrides_path):
+        return {}
+    with open(overrides_path, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+
 def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
 
-    lst, keep, player_names, hand_cnt, start_end, chips, player_dct, raw = [], False, set(), 1, {}, {}, group_names(player_dct), read_csv(repo, file_name)[::-1]
+    overrides = _load_game_overrides().get(file_name, {})
+    start_hand = overrides.get('start_hand', 1)
+    start_prefix = f'-- starting hand #{start_hand}'
+    lst, keep, player_names, hand_cnt, start_end, chips, player_dct, raw = [], False, set(), start_hand, {}, {}, group_names(player_dct), read_csv(repo, file_name)[::-1]
+    seated = {}
+    stood_pids = set()
+    extra_rows = []
     for i in raw:
         i['game_id'] = file_name
         i['at'] = datetime.datetime.strptime(i['at'].split('.')[0].replace('T', ' '), '%Y-%m-%d %H:%M:%S')
         i['entry'] = i['entry'].strip()\
+            .replace("♣", " Clubs")\
+            .replace("♦", " Diamonds")\
+            .replace("♥", " Hearts")\
+            .replace("♠", " Spades")\
             .replace("â£", " Clubs")\
             .replace("â¦", " Diamonds")\
             .replace("â¥", " Hearts")\
@@ -319,7 +274,7 @@ def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
             del i['order']
 
         if not keep:
-            if i['entry'].startswith('-- starting hand #1'):
+            if i['entry'].startswith(start_prefix):
                 start_end[hand_cnt] = {'startTs': i['at'], 'endTs': None}
                 keep = True
             else:
@@ -350,7 +305,7 @@ def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
     hand_dct, hand_lst = {'win_cards': [], 'event_lst': [], 'event_dct': {}}, []
 
     # Event Related
-    prev_dct = {'hand_cnt': 1,
+    prev_dct = {'hand_cnt': start_hand,
                 'pot': 0.0,
                 'starting_chips': {},
                 'current_chips': {},
@@ -362,7 +317,8 @@ def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
                 'winner': {'players': []},
                 'table_cards': {'winner': []},
                 'joined': [],
-                'remaining_players': []}
+                'remaining_players': [],
+                'street_bet': {}}
 
     for i in lst:
         i['hand'] = {**i['hand'], **start_end[i['hand']['number']]}
@@ -406,7 +362,8 @@ def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
                         'winner': {'players': []},
                         'table_cards': {'winner': []},
                         'joined': [],
-                        'remaining_players': []}
+                        'remaining_players': [],
+                        'street_bet': {}}
 
         if i['entry'].endswith(' and go all in'):
             i['allIn'] = True
@@ -439,9 +396,28 @@ def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
                 prev_dct['table_cards']['winner'] = i['cards']
             prev_dct['winner']['players'].append(i['entry'].split('"')[1])
             prev_dct['winner']['value'] = i['value']
+            win_player = i['entry'].split('"')[1]
+            if win_player in prev_dct['current_chips']:
+                prev_dct['current_chips'][win_player] += i['value']
         elif i['entry'].startswith('Player stacks: '):
             prev_dct['starting_chips'] = dict(i['starting_chips'])
             prev_dct['remaining_players'] = list(prev_dct['starting_chips'].keys())
+            for p_label, stack_val in prev_dct['starting_chips'].items():
+                pid = get_player_id(p_label)
+                if pid and not seated.get(pid) and pid in stood_pids:
+                    seated[pid] = p_label
+                    stood_pids.discard(pid)
+                    extra_rows.append({
+                        'game_id': file_name,
+                        'at': i['at'],
+                        'entry': f'Implicit join from player stacks for "{p_label}"',
+                        'move': 'Joined',
+                        'value': stack_val,
+                        'player': p_label,
+                        'playerId': pid,
+                        'playerName': get_player_name(p_label),
+                        'playerGroup': player_dct.get(pid, 'other'),
+                    })
         elif ' big blind of ' in i['entry']:
             i['move'], i['value'] = 'Big Blind', i['entry'].split(' big blind of ')[1]
             if i.get('allIn', False):
@@ -465,39 +441,73 @@ def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
             i['move'], i['cards'] = 'Flop', i['entry'].split('[')[1].replace(']', '').split(',')
             i['cards'] = [j.strip() for j in i['cards']]
             prev_dct['player'], prev_dct['amount'], prev_dct['position'], prev_dct['table_cards']['flop'] = None, None, 'Post Flop', i['cards']
+            prev_dct['street_bet'] = {}
         elif i['entry'].startswith('Turn') or i['entry'].startswith('turn'):
             i['move'], i['cards'] = 'Turn', i['entry'].split('[')[1].replace(']', '').split(',')
             i['cards'] = [j.strip() for j in i['cards']]
             prev_dct['player'], prev_dct['amount'], prev_dct['position'], prev_dct['table_cards']['turn'] = None, None, 'Post Turn', i['cards']
+            prev_dct['street_bet'] = {}
         elif i['entry'].startswith('River') or i['entry'].startswith('river'):
             i['move'], i['cards'] = 'River', i['entry'].split('[')[1].replace(']', '').split(',')
             i['cards'] = [j.strip() for j in i['cards']]
             prev_dct['player'], prev_dct['amount'], prev_dct['position'], prev_dct['table_cards']['river'] = None, None, 'Post River', i['cards']
+            prev_dct['street_bet'] = {}
         elif i['entry'].startswith('Undealt cards') or i['entry'].startswith('undealt cards'):
             i['move'], i['cards'] = 'Undealt Cards', i['entry'].split('[')[1].replace(']', '').split(',')
             i['cards'] = [j.strip() for j in i['cards']]
             prev_dct['player'], prev_dct['amount'], prev_dct['table_cards']['undealt'] = None, None, i['cards']
         elif i['entry'].startswith('Uncalled bet '):
             i['move'], i['value'] = 'Uncalled Bet', float(i['entry'].replace('Uncalled bet of ', '').split(' returned to')[0])
+            uncalled_player = i['entry'].split('"')[1]
+            if uncalled_player in prev_dct['current_chips']:
+                prev_dct['current_chips'][uncalled_player] += i['value']
             prev_dct['player'], prev_dct['amount'] = None, None
         elif ' joined the game with ' in i['entry']:
-            i['move'] = 'Joined'
-            prev_dct['joined'].append(i['entry'].split('"')[1])
+            _, pid, _ = player_id_name(i['entry'])
             i['value'] = float(i['entry'].split('with a stack of ')[1].replace('.', ''))
+            if seated.get(pid):
+                i['move'] = 'Joined (Duplicate)'
+            else:
+                i['move'] = 'Joined'
+                seated[pid] = i['entry'].split('"')[1]
+                stood_pids.discard(pid)
+                prev_dct['joined'].append(i['entry'].split('"')[1])
         elif i['entry'].endswith('requested a seat.'):
             i['move'] = 'Request'
         elif i['entry'].startswith('The admin approved the '):
             i['move'] = 'Approved'
             i['value'] = float(i['entry'].split('with a stack of ')[1].replace('.', ''))
         elif 'stand up with ' in i['entry']:
-            i['move'] = 'Stands'
+            _, pid, _ = player_id_name(i['entry'])
             i['value'] = float(i['entry'].split('with the stack of ')[1].replace('.', ''))
+            if seated.get(pid):
+                i['move'] = 'Stands'
+                seated[pid] = None
+                stood_pids.add(pid)
+            else:
+                i['move'] = 'Stands (Unseated)'
         elif ' sit back with ' in i['entry']:
             i['move'] = 'Sits'
             i['value'] = float(i['entry'].split('with the stack of ')[1].replace('.', ''))
         elif ' quits the game with ' in i['entry']:
-            i['move'] = 'Quits'
+            _, pid, _ = player_id_name(i['entry'])
             i['value'] = float(i['entry'].split('with a stack of ')[1].replace('.', ''))
+            if seated.get(pid):
+                i['move'] = 'Quits'
+                seated[pid] = None
+            else:
+                i['move'] = 'Quits (Unseated)'
+        elif i['entry'].startswith('The admin updated the player '):
+            m = re.search(r'"([^"]+)" stack from (\d+(?:\.\d+)?) to (\d+(?:\.\d+)?)', i['entry'])
+            if m:
+                pid = get_player_id(m.group(1))
+                if seated.get(pid):
+                    i['move'] = 'Admin Update'
+                    i['value'] = float(m.group(3)) - float(m.group(2))
+                else:
+                    i['move'] = 'Game'
+            else:
+                i['move'] = 'Game'
         elif i['entry'].startswith('The game')\
                 or 'run it twice' in i['entry']\
                 or i['entry'].startswith('WARNING:')\
@@ -518,10 +528,20 @@ def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
             elif prev_dct['player']:
                 i['actionFrom'], i['actionAmount'] = prev_dct['player'], prev_dct['amount']
 
-            if i.get('move') not in ('Win', 'Uncalled Bet', 'Joined', 'Request', 'Approved', 'Stands', 'Sits', 'Quits'):
-                prev_dct['pot'] += i.get('value', 0.0)
+            if i.get('move') not in ('Win', 'Uncalled Bet', 'Joined', 'Joined (Duplicate)', 'Request', 'Approved', 'Stands', 'Stands (Unseated)', 'Sits', 'Quits', 'Quits (Unseated)', 'Admin Update'):
+                val = i.get('value', 0.0)
+                if i.get('move') == 'Raise':
+                    already = prev_dct['street_bet'].get(i['player'], 0.0)
+                    delta = max(0.0, val - already)
+                    prev_dct['street_bet'][i['player']] = val
+                elif i.get('move') in ('Bet', 'Call', 'Small Blind', 'Big Blind'):
+                    delta = val
+                    prev_dct['street_bet'][i['player']] = prev_dct['street_bet'].get(i['player'], 0.0) + delta
+                else:
+                    delta = val
+                prev_dct['pot'] += delta
                 if i.get('player') in prev_dct['current_chips']:
-                    prev_dct['current_chips'][i['player']] -= i.get('value', 0.0)
+                    prev_dct['current_chips'][i['player']] -= delta
             if i.get('move') in ('Fold', 'Quits', 'Stands'):
                 if i['player'] in prev_dct['remaining_players']:
                     prev_dct['remaining_players'].remove(i['player'])
@@ -545,6 +565,22 @@ def parser(repo: str, file_name: str, me: str, player_dct: dict = None):
             else:
                 hand_dct['event_dct'][i['move']].append(i)
             prev_dct['event'] = i
+
+    # Append implicit joins and cash out any players still seated when the game ended
+    lst.extend(extra_rows)
+    for pid, p_label in seated.items():
+        if p_label and p_label in prev_dct['current_chips']:
+            lst.append({
+                'game_id': file_name,
+                'at': prev_dct['time'],
+                'entry': f'End of game cashout for "{p_label}"',
+                'move': 'End Cashout',
+                'value': prev_dct['current_chips'][p_label],
+                'player': p_label,
+                'playerId': pid,
+                'playerName': get_player_name(p_label),
+                'playerGroup': player_dct.get(pid, 'other'),
+            })
     return lst, hand_lst
 
 
@@ -561,3 +597,6 @@ def parse_games(repo: str, user_name: str, grouped: dict = None):
             lst.extend(event_lst)
             hands.extend(hand_lst)
     return lst, hands
+
+
+from poker.utils.identity import get_player_lookup, audit_player_groups, suggest_player_groups  # noqa: E402, F401
