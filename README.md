@@ -62,6 +62,7 @@ _Example of the package to run tests._
 
 ## Changelog
 * *1.0.0* - Working package.
+* *1.1.0* - Added dynamic `player_groups.json`, `game_overrides.json`, `identity.py` auditing/playstyle matching, and stack-tracking fixes.
 * *1.0.1* - Simplified package.
 * *1.0.2* - More perfomat, reduced plotting and analysis functionality.
 
